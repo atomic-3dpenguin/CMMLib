@@ -1,6 +1,12 @@
 // source_tag.hpp
 #pragma once
+
+/** @file source_tag.hpp
+ *  @brief Helpers for packing and validating transport source tags.
+ */
+
 #include <cstdint>
+#include <type_traits>
 
 namespace ph::tag {
 
@@ -14,13 +20,31 @@ namespace ph::tag {
 // - instance supports multiple CAN buses / multiple USB interfaces
 // - endpoint is big enough for most practical IDs
 
-enum class Channel : uint8_t {
-    CAN = 0x1,
-    USB = 0x2,
-    // Reserve more:
-    // SPARKS = 0x3,
-    // TEST   = 0x4,
-};
+/** @brief Channel identifier type stored in the upper nibble of a source tag. */
+using Channel = uint8_t;
+
+/** @brief Compile-time wrapper for a channel identifier value. */
+template <Channel Value>
+using channel_id = std::integral_constant<Channel, Value>;
+
+/** @brief Compile-time predicate that checks whether a pack of channel IDs is unique. */
+template <typename... ChannelIds>
+struct channels_are_unique : std::true_type {};
+
+template <typename First, typename... Rest>
+struct channels_are_unique<First, Rest...>
+    : std::bool_constant<((First::value != Rest::value) && ...) &&
+                         channels_are_unique<Rest...>::value> {};
+
+template <typename... ChannelIds>
+inline constexpr bool channels_are_unique_v = channels_are_unique<ChannelIds...>::value;
+
+/** @brief Trigger a compile-time error if any channel IDs in the pack are reused. */
+template <typename... ChannelIds>
+constexpr void assert_unique_channels() {
+    static_assert(channels_are_unique_v<ChannelIds...>,
+                  "Duplicate channel number assigned to multiple implementations");
+}
 
 constexpr uint32_t CHANNEL_SHIFT  = 28;
 constexpr uint32_t INSTANCE_SHIFT = 20;
@@ -29,33 +53,26 @@ constexpr uint32_t CHANNEL_MASK   = 0xFu;
 constexpr uint32_t INSTANCE_MASK  = 0xFFu;
 constexpr uint32_t ENDPOINT_MASK  = 0xFFFFFu;
 
+/** @brief Pack a channel, instance, and endpoint into a 32-bit source tag. */
 constexpr uint32_t make(Channel ch, uint8_t instance, uint32_t endpoint) {
     return ( (uint32_t(ch) & CHANNEL_MASK)   << CHANNEL_SHIFT  ) |
            ( (uint32_t(instance) & INSTANCE_MASK) << INSTANCE_SHIFT ) |
            ( endpoint & ENDPOINT_MASK );
 }
 
+/** @brief Extract the channel field from a packed source tag. */
 constexpr Channel  channel(uint32_t source_tag) {
     return Channel((source_tag >> CHANNEL_SHIFT) & CHANNEL_MASK);
 }
 
+/** @brief Extract the transport instance field from a packed source tag. */
 constexpr uint8_t  instance(uint32_t source_tag) {
     return uint8_t((source_tag >> INSTANCE_SHIFT) & INSTANCE_MASK);
 }
 
+/** @brief Extract the endpoint field from a packed source tag. */
 constexpr uint32_t endpoint(uint32_t source_tag) {
     return (source_tag & ENDPOINT_MASK);
-}
-
-// Convenience constructors (semantic naming)
-constexpr uint32_t can(uint8_t can_bus_index, uint32_t can_node_id) {
-    // can_node_id can be 11-bit (standard) or 29-bit (extended) — you choose how you store it.
-    // If you want strictness, clamp/validate at the caller.
-    return make(Channel::CAN, can_bus_index, can_node_id);
-}
-
-constexpr uint32_t usb(uint8_t usb_port_or_group, uint32_t usb_session_or_if) {
-    return make(Channel::USB, usb_port_or_group, usb_session_or_if);
 }
 
 } // namespace ph::tag

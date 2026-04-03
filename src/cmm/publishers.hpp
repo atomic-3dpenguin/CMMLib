@@ -1,139 +1,65 @@
 // publishers.hpp
 #pragma once
 
+/** @file publishers.hpp
+ *  @brief Generic CRTP publisher base and transport specialization point.
+ */
+
 #include <cstdint>
-#include "source_tag.hpp"
+
 #include "cmm.hpp"
+#include "source_tag.hpp"
 
 namespace ph {
 
-// ------------------------------
-// Transport frame hints (minimal)
-// ------------------------------
-// You likely already have a CAN/USB framing layer.
-// These are intentionally tiny and can be replaced by your real frame structs.
-
-struct CanTxFrame {
-    uint32_t can_id = 0;      // arbitration ID
-    uint8_t  dlc = 0;
-    uint8_t  data[8] = {0};
-};
-
-struct UsbTxPacket {
-    // Could be CDC write, bulk endpoint, etc.
-    // Keep it simple: a pointer/len would be typical.
-    const uint8_t* data = nullptr;
-    uint16_t len = 0;
-};
-
-// --------------------------------------
-// CANPublisher (no heap, no virtual)
-// --------------------------------------
-// Requirements for CanDriverT:
-//   bool send(const CanTxFrame& f);
-//
-// Encoding suggestion (response):
-//   data[0] = response code
-//   data[1] = arg echo (optional)
-//   data[2..3] = cmd_id (LE)
-//   data[4..7] = seq (LE, 32-bit)  (or truncate if you prefer)
-//
-// NOTE: You can choose a different packing; the key is correlation survives.
-
-template <typename CanDriverT>
-class CanPublisher final : public ResponsePublisherPort<CanPublisher<CanDriverT>> {
+/**
+ * @brief Generic CRTP base for response publishers that emit transport-specific frames.
+ *
+ * @tparam Derived Concrete publisher type.
+ * @tparam CommandT Command envelope type.
+ * @tparam FrameT Transport frame type assembled before transmission.
+ */
+template <typename Derived, typename CommandT, typename FrameT>
+class TaggedFramePublisher : public ResponsePublisherPort<Derived, CommandT> {
 public:
-    explicit CanPublisher(CanDriverT& drv, uint8_t can_bus_index, uint32_t base_resp_can_id)
-        : drv_(drv), can_bus_index_(can_bus_index), base_resp_can_id_(base_resp_can_id) {}
-
-    void publish_impl(const Command& cmd, CommandResponse resp) {
-        // Only publish if this command originated from CAN (optional policy).
-        if (tag::channel(cmd.corr.source_tag) != tag::Channel::CAN) {
+    /** @brief Publish a response if the command correlation channel matches the transport. */
+    void publish_impl(const CommandT& cmd, CommandResponse resp) {
+        Derived& derived = static_cast<Derived&>(*this);
+        if (tag::channel(cmd.corr.source_tag) != derived.channel_impl()) {
             return;
         }
 
-        const uint32_t node_id = tag::endpoint(cmd.corr.source_tag);
-        (void)node_id; // if you want per-node routing, incorporate it into can_id
-
-        CanTxFrame f{};
-        f.can_id = base_resp_can_id_; // could also incorporate node_id or use separate reply IDs per node
-        f.dlc = 8;
-
-        f.data[0] = uint8_t(resp);
-        f.data[1] = cmd.arg;
-        const uint16_t cid = uint16_t(cmd.id);
-        f.data[2] = uint8_t(cid & 0xFF);
-        f.data[3] = uint8_t((cid >> 8) & 0xFF);
-
-        const uint32_t seq = cmd.corr.seq;
-        f.data[4] = uint8_t(seq & 0xFF);
-        f.data[5] = uint8_t((seq >> 8) & 0xFF);
-        f.data[6] = uint8_t((seq >> 16) & 0xFF);
-        f.data[7] = uint8_t((seq >> 24) & 0xFF);
-
-        (void)drv_.send(f);
-    }
-
-    // Helper: create correlation for incoming CAN message
-    ph::CorrelationId make_corr_from_can(uint32_t can_node_id, uint32_t seq) const {
-        return ph::CorrelationId{ ph::tag::can(can_bus_index_, can_node_id), seq };
-    }
-
-private:
-    CanDriverT& drv_;
-    uint8_t can_bus_index_ = 0;
-    uint32_t base_resp_can_id_ = 0;
-};
-
-// --------------------------------------
-// USBPublisher (no heap, no virtual)
-// --------------------------------------
-// Requirements for UsbDriverT:
-//   bool write(const uint8_t* data, uint16_t len);
-//
-// Encoding suggestion (response packet):
-//   [0]  = response code
-//   [1]  = arg echo
-//   [2..3] = cmd_id (LE)
-//   [4..7] = seq (LE)
-//   (Optional additional bytes can be appended by the comm channel for status queries)
-
-template <typename UsbDriverT>
-class UsbPublisher final : public ResponsePublisherPort<UsbPublisher<UsbDriverT>> {
-public:
-    explicit UsbPublisher(UsbDriverT& drv, uint8_t usb_port_or_group)
-        : drv_(drv), usb_port_or_group_(usb_port_or_group) {}
-
-    void publish_impl(const Command& cmd, CommandResponse resp) {
-        if (tag::channel(cmd.corr.source_tag) != tag::Channel::USB) {
+        FrameT frame{};
+        if (!derived.encode_frame_impl(cmd, resp, frame)) {
             return;
         }
 
-        uint8_t pkt[8] = {0};
-        pkt[0] = uint8_t(resp);
-        pkt[1] = cmd.arg;
+        derived.send_frame_impl(frame);
+    }
 
-        const uint16_t cid = uint16_t(cmd.id);
-        pkt[2] = uint8_t(cid & 0xFF);
-        pkt[3] = uint8_t((cid >> 8) & 0xFF);
+protected:
+    /** @brief Return the first payload byte or zero if the command payload is empty. */
+    static uint8_t first_payload_byte(const CommandT& cmd) {
+        return (cmd.payload_size > 0u) ? cmd.payload[0] : 0u;
+    }
+
+    /** @brief Encode the standard 8-byte response payload shared by the built-in transports. */
+    static void encode_topic_and_seq(const CommandT& cmd, uint8_t (&data)[8], CommandResponse resp) {
+        data[0] = static_cast<uint8_t>(resp);
+        data[1] = first_payload_byte(cmd);
+        data[2] = static_cast<uint8_t>(cmd.topic & 0xFFu);
+        data[3] = static_cast<uint8_t>((cmd.topic >> 8) & 0xFFu);
 
         const uint32_t seq = cmd.corr.seq;
-        pkt[4] = uint8_t(seq & 0xFF);
-        pkt[5] = uint8_t((seq >> 8) & 0xFF);
-        pkt[6] = uint8_t((seq >> 16) & 0xFF);
-        pkt[7] = uint8_t((seq >> 24) & 0xFF);
-
-        (void)drv_.write(pkt, sizeof(pkt));
+        data[4] = static_cast<uint8_t>(seq & 0xFFu);
+        data[5] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+        data[6] = static_cast<uint8_t>((seq >> 16) & 0xFFu);
+        data[7] = static_cast<uint8_t>((seq >> 24) & 0xFFu);
     }
-
-    // Helper: create correlation for incoming USB message
-    ph::CorrelationId make_corr_from_usb(uint32_t session_or_if, uint32_t seq) const {
-        return ph::CorrelationId{ ph::tag::usb(usb_port_or_group_, session_or_if), seq };
-    }
-
-private:
-    UsbDriverT& drv_;
-    uint8_t usb_port_or_group_ = 0;
 };
+
+/** @brief Primary template for transport-specific response publishers. */
+template <tag::Channel ChannelV, typename CommandT, typename DriverT>
+class TransportPublisher;
 
 } // namespace ph
